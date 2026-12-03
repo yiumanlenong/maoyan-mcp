@@ -287,6 +287,7 @@ def performance_tickets(client: DamaiClient, item_id: str) -> dict:
     inner = mid.get("item") or {}
     bases = inner.get("performBases") or []
     if not bases:
+        logged_in = bool(get_cookies())
         return {
             "ok": True,
             "item_id": str(item_id),
@@ -299,10 +300,8 @@ def performance_tickets(client: DamaiClient, item_id: str) -> dict:
             "shows": [],
             "note": (
                 "大麦公开的 H5 详情接口目前不返回场次列表（performBases 为空），"
-                "且按场次查票档的接口需要登录后的淘宝登录 Cookie（cookie2 + "
-                "tb_token_）；因此本次只返回了演出的时间范围与票价区间，"
-                "没有编造场次。如需按场次查票档，请先用 damai_import_cookie "
-                "导入登录后的 Cookie，等大麦恢复返回场次列表后再试。"
+                + ("已登录，但仍无场次可查；" if logged_in else "且按场次查票档的接口需要登录后的淘宝登录 Cookie（cookie2 + tb_token_），请先用 damai_import_cookie 导入登录后的 Cookie；")
+                + "因此本次只返回了演出的时间范围与票价区间，没有编造场次。等大麦恢复返回场次列表后再试。"
             ),
         }
     session = get_cookies()
