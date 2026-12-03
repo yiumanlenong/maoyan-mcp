@@ -1,8 +1,8 @@
 """MCP server entrypoint (FastMCP, stdio transport).
 
-Read-only query tools for Maoyan movies + performances. No ordering,
-no ticket grabbing, no payments. See README.md for setup and NOTES.md
-for endpoint research.
+Read-only query tools for Maoyan movies + performances and Damai
+performances. No ordering, no ticket grabbing, no payments. See
+README.md for setup and NOTES.md for endpoint research.
 """
 
 from __future__ import annotations
@@ -17,11 +17,17 @@ from .auth import import_cookie as _import_cookie
 from .auth import logout as _logout
 from .cities import resolve_city
 from .client import MaoyanClient
+from .damai_auth import auth_status as _damai_auth_status
+from .damai_auth import import_cookie as _damai_import_cookie
+from .damai_auth import logout as _damai_logout
+from .damai_client import DamaiClient
 from .errors import LoginUnavailableError, MaoyanError
+from .providers import damai as damai_provider
 from .providers import maoyan as provider
 
 mcp = FastMCP("maoyan-mcp")
 _client = MaoyanClient()
+_damai_client = DamaiClient()
 
 
 def _ok(data, **extra):
@@ -137,6 +143,73 @@ def login_with_sms(phone: str, code: str) -> dict:
 
 def main() -> None:
     mcp.run(transport="stdio")
+
+
+# ---------------------------------------------------------------------------
+# Damai (大麦) — read-only performance queries. Damai has no movies.
+# Tool names carry the damai_ prefix; Maoyan tool names are unchanged.
+# ---------------------------------------------------------------------------
+
+@mcp.tool(description="大麦热门演出列表（演唱会、话剧、音乐会、体育等）。city 可传城市名如“深圳”——大麦的榜单是全国热门榜，城市筛选在本地按场馆城市做；小城市可能返回较少。category 可传“演唱会”“音乐会”“话剧歌剧”“舞蹈芭蕾”“曲苑杂坛”“体育”“展览休闲”或编号。")
+def damai_get_hot_performances(city: str | None = "深圳", category: str | int | None = None,
+                               limit: int = 20) -> dict:
+    return _guard(lambda: _ok(damai_provider.hot_performances(
+        _damai_client, city, category, max(1, min(limit, 50)))))
+
+
+@mcp.tool(description="大麦按关键词搜演出（片名/艺人/场馆名）。注意：大麦没有可用的公开关键词搜索接口，本工具是在热门榜里筛选；如需查指定演出，请用演出编号调 damai_get_performance_detail。city 可传城市名，不传则全国。")
+def damai_search_performances(keyword: str, city: str | None = None,
+                              category: str | int | None = None, limit: int = 20) -> dict:
+    def run():
+        items = damai_provider.search_performances(
+            _damai_client, keyword, city, category, max(1, min(limit, 50)))
+        return _ok(items, note="大麦没有公开的演出关键词搜索接口，本工具是在热门榜（最多 150 条）内按关键词筛选；如需查指定演出，请用演出编号调 damai_get_performance_detail。")
+    return _guard(run)
+
+
+@mcp.tool(description="大麦演出详情：时间、城市、场馆、票价区间、开售时间、艺人等，无需登录。item_id 来自大麦热门演出列表。")
+def damai_get_performance_detail(item_id: str) -> dict:
+    return _guard(lambda: _ok(damai_provider.performance_detail(_damai_client, item_id)))
+
+
+@mcp.tool(description="大麦演出场次与票档。诚实说明：大麦公开的 H5 详情接口目前不返回场次列表，且按场次查票档需要登录；本工具返回演出时间范围与票价区间，并说明场次不可用的原因，不编造场次。")
+def damai_get_performance_tickets(item_id: str) -> dict:
+    return _guard(lambda: damai_provider.performance_tickets(_damai_client, item_id))
+
+
+@mcp.tool(description="查看大麦当前登录状态。")
+def damai_auth_status() -> dict:
+    return _guard(lambda: _damai_auth_status(_damai_client))
+
+
+@mcp.tool(description="导入大麦登录 Cookie（后备登录方式）：先在浏览器里登录大麦，再取 .damai.cn 的登录 Cookie 整串，如 cookie2=xxx; tb_token_=xxx（还可带 cna、t、damai.cn_user 等）。注意：大麦现在的登录里没有 SESSION 这个 Cookie。验证通过后保存在本机 ~/.maoyan-mcp/damai_auth.json（0600），不上传。注意：该登录验证尚未用真实登录测过，见 README。")
+def damai_import_cookie(cookie: str) -> dict:
+    return _guard(lambda: _damai_import_cookie(_damai_client, cookie))
+
+
+@mcp.tool(description="退出大麦登录：删除本机保存的大麦登录凭证。")
+def damai_logout() -> dict:
+    return _guard(lambda: _damai_logout())
+
+
+@mcp.tool(description="【暂未实现】大麦发送短信验证码。大麦登录是淘宝/支付宝账号体系，需先过滑块验证或 App 扫码，无法用纯接口完成，调用会明确返回不可用及替代方案。")
+def damai_send_sms_code(phone: str) -> dict:
+    if not re.fullmatch(r"1\d{10}", phone or ""):
+        return {"ok": False, "error": "bad_phone", "message": "手机号格式不正确，应为 11 位、1 开头。"}
+    return {"ok": False, "error": "sms_login_unavailable",
+            "message": "短信验证码登录暂未实现：大麦登录是淘宝/支付宝账号体系，需要先通过滑块验证或 App 扫码，无法用纯接口完成。",
+            "hint": "可用替代方案：damai_import_cookie，从浏览器导入登录后的 Cookie（cookie2、tb_token_ 等）。"}
+
+
+@mcp.tool(description="【暂未实现】大麦用短信验证码登录。原因同 damai_send_sms_code：需先过滑块验证或 App 扫码，无法用纯接口完成。")
+def damai_login_with_sms(phone: str, code: str) -> dict:
+    if not re.fullmatch(r"1\d{10}", phone or ""):
+        return {"ok": False, "error": "bad_phone", "message": "手机号格式不正确，应为 11 位、1 开头。"}
+    if not re.fullmatch(r"\d{4,8}", code or ""):
+        return {"ok": False, "error": "bad_code", "message": "验证码格式不正确。"}
+    return {"ok": False, "error": "sms_login_unavailable",
+            "message": "短信验证码登录暂未实现：大麦登录是淘宝/支付宝账号体系，需要先通过滑块验证或 App 扫码，无法用纯接口完成。",
+            "hint": "可用替代方案：damai_import_cookie，从浏览器导入登录后的 Cookie（cookie2、tb_token_ 等）。"}
 
 
 if __name__ == "__main__":

@@ -1,14 +1,16 @@
-# maoyan-mcp（猫眼票务查询 MCP）
+# maoyan-mcp（猫眼 + 大麦票务查询 MCP）
 
-一个只读的 MCP（模型上下文协议）服务器：让 AI 助手查询猫眼电影排片和猫眼演出信息。
-只做查询，不下单、不抢票、不支付。
+一个只读的 MCP（模型上下文协议）服务器：让 AI 助手查询猫眼电影排片、
+猫眼演出和大麦演出信息。只做查询，不下单、不抢票、不支付。
 
 > **English summary**: A read-only MCP server (FastMCP, stdio) for querying
-> Maoyan movie showtimes and performance listings in China. Query-only —
-> no ordering, no ticket grabbing, no payments. See NOTES.md for endpoint
-> research (kept out of git by default).
+> Maoyan movie showtimes and performance listings and Damai performance
+> listings in China. Query-only — no ordering, no ticket grabbing, no
+> payments. See NOTES.md for endpoint research (kept out of git by default).
 
 ## 功能
+
+### 猫眼
 
 | 工具 | 说明 | 需要登录 |
 |---|---|---|
@@ -24,6 +26,19 @@
 | `get_performance_tickets` | 演出场次与票档：时间、票档名、票面价/实售价、余票、限购（预售和已开售都已实测） | **是** |
 | `auth_status` / `import_cookie` / `logout` | 登录状态 / Cookie 导入 / 退出 | — |
 | `send_sms_code` / `login_with_sms` | **暂未实现**（见下） | — |
+
+### 大麦
+
+大麦没有电影排片，只有演出。工具名都带 `damai_` 前缀。
+
+| 工具 | 说明 | 需要登录 |
+|---|---|---|
+| `damai_get_hot_performances` | 大麦热门演出列表，可按城市/分类筛选 | 否 |
+| `damai_search_performances` | 在热门榜内按关键词（片名/艺人/场馆）筛选 | 否 |
+| `damai_get_performance_detail` | 演出详情：时间、城市、场馆、票价区间、开售时间、艺人 | 否 |
+| `damai_get_performance_tickets` | 演出场次与票档（见“已知限制”：目前场次不可用） | 部分 |
+| `damai_auth_status` / `damai_import_cookie` / `damai_logout` | 大麦登录状态 / Cookie 导入 / 退出 | — |
+| `damai_send_sms_code` / `damai_login_with_sms` | **暂未实现**（见下） | — |
 
 ## 安装
 
@@ -55,7 +70,8 @@ Python ≥ 3.10。依赖只有 `fastmcp` 和 `httpx`。
 冒烟测试（无需登录，真实联网查询）：
 
 ```bash
-.venv/bin/python scripts/smoke.py
+.venv/bin/python scripts/smoke.py                 # 猫眼电影 + 演出
+.venv/bin/python scripts/smoke_damai.py           # 大麦热门 / 搜索 / 详情
 ```
 
 演出票档冒烟测试（需要先 `import_cookie` 登录，真实联网查询）：
@@ -63,6 +79,15 @@ Python ≥ 3.10。依赖只有 `fastmcp` 和 `httpx`。
 ```bash
 .venv/bin/python scripts/smoke_tickets.py [演出编号 ...]
 # 默认查 518642（[第25小时]跨年演唱会）和 509000（话剧《茶馆》）
+.venv/bin/python scripts/smoke_damai_tickets.py [演出编号 ...]
+# 默认查 1095761949422（周传雄深圳站）和 1101026106334（回春丹佛山站）
+```
+
+大麦登录单独验证（不保存凭证，Cookie 只从 stdin 读）：
+
+```bash
+printf '%s' 'cookie2=...; tb_token_=...; ...' \
+  | .venv/bin/python scripts/test_damai_auth.py
 ```
 
 ## 登录
@@ -91,7 +116,66 @@ yoda），其 `behavior` / `_token` 参数与真实浏览器里的滑动轨迹�
 > 大众点评 App 扫码登录是另一条已验证可行的路（catbus 项目在用），
 > 但它需要 H5guard 的 JS 签名，本项目 MVP 未实现，见 NOTES.md。
 
+### 大麦登录：导入淘宝登录 Cookie（没有 SESSION）
+
+大麦的登录是淘宝/支付宝账号体系，短信登录同样需要先过滑块验证
+或 App 扫码，没有纯接口流程，所以 `damai_send_sms_code` /
+`damai_login_with_sms` 也明确返回不可用。
+
+后备方式与猫眼相同，只是 Cookie 不同：**大麦现在的登录里没有
+`SESSION` 这个 Cookie**（2026-12-03 用真实登录验证过：已登录
+的浏览器里，passport.damai.cn 和 www.damai.cn 的 `.damai.cn`
+Cookie 列表里都没有 `SESSION` 这一行）。登录校验用的是淘宝的
+登录 Cookie 组合，必须带上：
+
+- 必需：`cookie2`（淘宝登录会话）+ `tb_token_`（Damai H5 里
+  叫这个名字，淘宝侧也写作 `_tb_token_`）；
+- 一起导入更好：`cna`、`t`、`_hvn_login`、`damai.cn_user`、
+  `damai.cn_nickName`、`isg`、`sgcookie` 等其余 `.damai.cn`
+  登录 Cookie；`_m_h5_tk` / `_m_h5_tk_enc` 不用复制，程序每次
+  调用时会自己向网关领新的。
+
+步骤：
+
+1. 在浏览器里登录[大麦](https://www.damai.cn)；
+2. 开发者工具 → Application → Cookies → `.damai.cn`，在列表里
+   找到 `cookie2`、`tb_token_` 等，双击 Value 单元格复制完整值
+   （值很长，单击只选中一部分，必须双击复制）；
+3. 调 `damai_import_cookie`，传入整串
+   `cookie2=<值>; tb_token_=<值>; cna=<值>; ...`。
+
+工具会先拿这组凭证去大麦的登录接口校验（未通过则不保存），通过后
+保存在本机 `~/.maoyan-mcp/damai_auth.json`（文件权限 0600），与猫眼
+的凭证分开存。登录 Cookie 会过期，过期后需重新登录、重新导入。
+**注意：这条登录链路尚未用真实登录验证过**（构建时没有可用的
+大麦登录），见“已知限制”。想先单独验证登录而不保存凭证，可跑
+`scripts/test_damai_auth.py`（Cookie 只从 stdin 读，不会打印出来）。
+
 ## 已知限制（诚实说明，不伪造数据）
+
+### 大麦
+
+- **按场次查票档目前不可用**：大麦公开的 H5 详情接口目前不返回
+  场次列表（`performBases` 为空，多个项目、多种参数都试过），且按
+  场次查票档的接口本身也需要登录。`damai_get_performance_tickets`
+  因此只返回演出的时间范围与票价区间，并如实说明场次不可用，
+  不编造场次和票价。等大麦恢复返回场次列表后，代码里已留好
+  按场次查票档的路径（需配合 `damai_import_cookie` 的登录 Cookie）。
+- **没有公开的关键词搜索接口**：`damai_search_performances` 是在
+  热门榜（最多 150 条）内按关键词筛选，不是全库搜索；查指定演出
+  请用演出编号调 `damai_get_performance_detail`。
+- **热门榜是全国榜**：大麦的榜单接口忽略城市参数，城市筛选是在
+  本地按场馆城市做的；小城市（如东莞、惠州）在前 150 条热门里
+  可能一条都没有，这不代表当地没有演出，只是榜单覆盖不到。
+- **大麦登录链路未实测**：`damai_import_cookie` 的校验逻辑是按
+  上游接口的返回码写的，但构建时没有真实的大麦登录 Cookie 可用，
+  没有验证通过；用真实登录导入后请先跑
+  `scripts/test_damai_auth.py`（只从 stdin 读 Cookie，不保存）
+  或 `scripts/smoke_damai_tickets.py` 验证。另：大麦现在的登录
+  里没有 `SESSION` 这个 Cookie，见“大麦登录”一节，不要只传
+  `SESSION`。
+
+### 猫眼
 
 - **售价不完整**：电影场次的售价是猫眼“石墨字体”加密的，接口返回的是
   自定义字体码位而非数字，无法直接解析。本项目不猜价格，
@@ -116,18 +200,19 @@ yoda），其 `behavior` / `_token` 参数与真实浏览器里的滑动轨迹�
   的影院里《饥饿游戏：收获日出》只排到 12 月 4 日，12 月 5 日尚无场次，
   这是真实数据，不是接口故障。
 
-## 扩展：接大麦
+## 平台结构
 
 `src/maoyan_mcp/providers/` 是按平台拆的：`maoyan.py` 实现猫眼，
-`base.py` 是 provider 的最小约定。后续接大麦时新增
-`providers/damai.py`，在 `server.py` 里按平台分发即可，本次未实现大麦。
+`damai.py` 实现大麦，`__init__.py` 里是 provider 的最小约定
+（`TicketProvider`）。新平台照此加一个 provider 文件，在 `server.py`
+里按平台分发即可。
 
 ## 免责声明
 
-- 本项目与猫眼无关，是非官方的个人学习/研究项目。
-- 请遵守猫眼的服务条款；仅以普通浏览的频率查询，不要高频抓取，
+- 本项目与猫眼、大麦无关，是非官方的个人学习/研究项目。
+- 请遵守猫眼、大麦的服务条款；仅以普通浏览的频率查询，不要高频抓取，
   不要用于批量爬取或抢票。
-- 猫眼接口未公开，随时可能变更或加风控；接口失效时工具会返回明确的
+- 两家接口都未公开，随时可能变更或加风控；接口失效时工具会返回明确的
   上游错误，而不是假数据。
 
 ## License
