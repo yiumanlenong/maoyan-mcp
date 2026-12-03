@@ -109,7 +109,7 @@ def auth_status() -> dict:
     return _guard(lambda: _auth_status(_client))
 
 
-@mcp.tool(description="导入登录 Cookie（后备登录方式）：传入浏览器里 .dianping.com 的 dper 值，如 dper=xxx。验证通过后保存在本机 ~/.maoyan-mcp/auth.json（0600），不上传。")
+@mcp.tool(description="导入登录 Cookie（后备登录方式）：先在浏览器里登录大众点评（www.dianping.com）再取 .dianping.com 的 dper 值，如 dper=xxx——只登录猫眼演出拿不到它。验证通过后保存在本机 ~/.maoyan-mcp/auth.json（0600），不上传。")
 def import_cookie(cookie: str) -> dict:
     return _guard(lambda: _import_cookie(_client, cookie))
 
