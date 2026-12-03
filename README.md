@@ -79,7 +79,8 @@ yoda），其 `behavior` / `_token` 参数与真实浏览器里的滑动轨迹�
 
 ### 可用的后备方式：导入 Cookie
 
-1. 在浏览器里登录**大众点评**（www.dianping.com），用和猫眼同一个手机号。注意：只登录猫眼演出拿不到这个 Cookie，实测猫眼演出站本身没有 `.dianping.com` 的 Cookie，只有登录大众点评后才有 `dper`；
+1. 在浏览器里登录[大众点评](https://www.dianping.com)，用和猫眼同一个手机号。
+   注意：只登录猫眼演出拿不到这个 Cookie，实测猫眼演出站本身没有 `.dianping.com` 的 Cookie，只有登录大众点评后才有 `dper`；
 2. 开发者工具 → Application → Cookies → `.dianping.com`，复制 `dper` 的值；
 3. 调 `import_cookie`，传入 `dper=<值>`。
 
