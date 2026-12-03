@@ -7,7 +7,10 @@ or committed.
 
 How to get a ``dper`` value (manual step, done by the user in their own
 browser):
-1. Log in to Maoyan演出 / 大众点评 in the browser.
+1. Log in to 大众点评 (www.dianping.com) in the browser, with the same
+   phone number as Maoyan. NOTE: logging in to Maoyan演出 alone does NOT
+   set a ``.dianping.com`` cookie — verified 2026-12-03, only a Dianping
+   login creates ``dper``.
 2. Open developer tools → Application → Cookies → ``.dianping.com`` and
    copy the value of the ``dper`` cookie.
 3. Call the ``import_cookie`` tool with ``dper=<value>`` (or the whole
