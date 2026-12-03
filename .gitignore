@@ -1,0 +1,26 @@
+# Maoyan MCP (猫眼票务查询 MCP)
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Auth / session — never commit these
+*.auth.json
+auth.json
+**/.maoyan-mcp/
+
+# Local research scratch (not part of the published package)
+research/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Local research notes, not published
+NOTES.md
