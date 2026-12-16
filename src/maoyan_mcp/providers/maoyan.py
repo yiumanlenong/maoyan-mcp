@@ -893,7 +893,7 @@ def _public_performance_tickets(
     result = {
         "ok": True,
         "item_id": str(item_id),
-        "source": "public_show_api",
+        "api_mode": "public_show_api",
         "login_used": False,
         "date_filter": date,
         "total_shows": len(shows),

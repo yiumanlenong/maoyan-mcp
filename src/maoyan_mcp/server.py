@@ -1,15 +1,26 @@
 """MCP server entrypoint (FastMCP).
 
-Read-only query tools for Maoyan (movies + performances) and Damai
-(performances). Supports browsing full city performance catalogs by exact
-date/date-range/category without keywords, cross-platform discovery,
-full-catalog Maoyan performance search, no-login Maoyan show/ticket lookup,
-and Maoyan movie far-future presale & IMAX/hall-type monitoring.
+Domain-oriented read-only query tools (9 tools total) organized by product
+category rather than platform:
+
+* Performances (演出 — 演唱会/话剧/音乐剧/脱口秀/相声/音乐会/舞蹈/展览/Livehouse/体育…):
+    - ``find_performances``       (aggregate 猫眼 + 大麦 by default, or pick one)
+    - ``get_performance_detail``  (pass source="猫眼" / "大麦" / "自动")
+    - ``get_performance_tickets`` (pass source="猫眼" / "大麦" / "自动")
+* Movies (电影 — 猫眼):
+    - ``find_movies``             (热映 / 待映 / 搜索)
+    - ``get_movie_detail``
+    - ``find_cinemas``            (城市影院 / 按片查远期预售及 IMAX 等影厅)
+    - ``get_cinema_showtimes``    (具体场次，传 movie_id 支持远期预售)
+* Helpers & Auth:
+    - ``list_filters``
+    - ``manage_auth``             (状态 / 导入 / 退出)
+
+Every response tags its platform clearly in Chinese: ``"猫眼"`` or ``"大麦"``.
 """
 
 from __future__ import annotations
 
-import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 
@@ -24,13 +35,18 @@ from .damai_auth import auth_status as _damai_auth_status
 from .damai_auth import import_cookie as _damai_import_cookie
 from .damai_auth import logout as _damai_logout
 from .damai_client import DamaiClient
-from .errors import LoginUnavailableError, MaoyanError
+from .errors import MaoyanError
 from .providers import damai as damai_provider
 from .providers import maoyan as provider
 
 mcp = FastMCP("maoyan-mcp")
 _client = MaoyanClient()
 _damai_client = DamaiClient()
+
+SOURCE_MAOYAN = "猫眼"
+SOURCE_DAMAI = "大麦"
+SOURCE_ALL = "全部"
+SOURCE_AUTO = "自动"
 
 
 def _ok(data, **extra):
@@ -55,76 +71,167 @@ def _today() -> str:
     return date.today().isoformat()
 
 
+def _normalize_source(
+    source: str | None,
+    *,
+    allow_all: bool = False,
+    allow_auto: bool = False,
+    default: str = SOURCE_ALL,
+) -> str:
+    raw = (source or "").strip()
+    if not raw:
+        return default
+    low = raw.lower()
+    if raw in (SOURCE_MAOYAN, "猫眼演出", "猫眼电影") or low in ("maoyan", "my"):
+        return SOURCE_MAOYAN
+    if raw in (SOURCE_DAMAI, "大麦网", "大麦演出") or low in ("damai", "dm"):
+        return SOURCE_DAMAI
+    if allow_all and (raw in (SOURCE_ALL, "双平台", "所有") or low in ("all", "both")):
+        return SOURCE_ALL
+    if allow_auto and (raw in (SOURCE_AUTO, "默认") or low in ("auto",)):
+        return SOURCE_AUTO
+    allowed = [SOURCE_MAOYAN, SOURCE_DAMAI]
+    if allow_all:
+        allowed.insert(0, SOURCE_ALL)
+    if allow_auto:
+        allowed.insert(0, SOURCE_AUTO)
+    raise MaoyanError(
+        f"不支持的平台来源：{raw}",
+        hint=f"请传入：{' / '.join(allowed)}。",
+    )
+
+
+def _infer_performance_source(item_id: str, source: str | None) -> str:
+    norm = _normalize_source(source, allow_auto=True, default=SOURCE_AUTO)
+    if norm != SOURCE_AUTO:
+        return norm
+    digits = str(item_id).strip()
+    if digits.isdigit() and len(digits) >= 10:
+        return SOURCE_DAMAI
+    return SOURCE_MAOYAN
+
+
+def _unify_maoyan_perf(item: dict) -> dict:
+    return {
+        "source": SOURCE_MAOYAN,
+        "id": str(item.get("id")),
+        "name": item.get("name"),
+        "category": item.get("category"),
+        "city": item.get("city"),
+        "venue": item.get("venue"),
+        "address": item.get("address"),
+        "show_time": item.get("show_time_range"),
+        "price_range": item.get("price_range"),
+        "lowest_price": item.get("lowest_price"),
+        "status": item.get("status_text"),
+        "has_inventory": item.get("has_inventory"),
+        "tags": item.get("tags"),
+        "url": item.get("url"),
+    }
+
+
+def _unify_damai_perf(item: dict) -> dict:
+    return {
+        "source": SOURCE_DAMAI,
+        "id": str(item.get("id")),
+        "name": item.get("name"),
+        "category": item.get("sub_category") or item.get("category"),
+        "city": item.get("city"),
+        "venue": item.get("venue"),
+        "performers": item.get("performers"),
+        "show_time": item.get("show_time"),
+        "price_range": item.get("price_str"),
+        "lowest_price": item.get("price_low"),
+        "score": item.get("score"),
+        "discount_rate": item.get("discount_rate"),
+        "promo_tags": item.get("promo_tags"),
+        "status": item.get("status"),
+        "url": item.get("url"),
+    }
+
+
+def _interleave(a: list[dict], b: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    n = max(len(a), len(b))
+    for i in range(n):
+        if i < len(a):
+            out.append(a[i])
+        if i < len(b):
+            out.append(b[i])
+    return out
+
+
 # ---------------------------------------------------------------------------
-# Discovery & Metadata (Cross-platform)
+# 1. 演出（Performances — 自动聚合猫眼 + 大麦，也可指定单平台）
 # ---------------------------------------------------------------------------
 
 @mcp.tool(
     description=(
-        "【推荐首选】一键同时查询猫眼 + 大麦双平台的演出列表，无需关键词！"
-        "适合“某天某城市有啥演出”“北京 12 月 25 日有什么话剧/脱口秀/演唱会/展览”等场景。"
-        "支持按城市、精确日期（date: YYYY-MM-DD）或日期区间（start_date/end_date）、"
-        "快捷时间（time_filter: 今天/明天/本周末/一月内）、分类（如 演唱会/话剧/音乐剧/脱口秀/音乐会/相声/Livehouse/展览/舞蹈/亲子/体育）"
-        "以及可选关键词（keyword）双平台并发查询并返回汇总结果。"
+        "查找演出（演唱会、话剧、音乐剧、脱口秀、相声、音乐会、舞蹈、展览、Livehouse、亲子、体育等），无需登录。"
+        "支持两种模式：① 不传 keyword：按城市 + 日期/日期区间/快捷时间 + 分类逛全城演出（如“25号北京有啥演出”“本周末上海脱口秀”）；"
+        "② 传 keyword：按关键词搜演出（如“茶馆”“开心麻花”“周传雄”）。"
+        "默认 source=\"全部\" 并发查猫眼与大麦两家，返回统一列表并在每条结果标注 source（\"猫眼\" 或 \"大麦\"）；"
+        "若只想查某一家，可传 source=\"猫眼\" 或 source=\"大麦\"。"
     )
 )
-def discover_performances(
+def find_performances(
     city: str = "北京",
+    keyword: str | None = None,
     date: str | None = None,
     start_date: str | None = None,
     end_date: str | None = None,
     time_filter: str | None = None,
     category: str | None = None,
-    keyword: str | None = None,
-    sort: str = "recommend",
-    limit_per_platform: int = 15,
+    sort: str = "推荐",
+    source: str = "全部",
+    page: int = 1,
+    limit: int = 20,
 ) -> dict:
     def run():
-        lim = max(1, min(limit_per_platform, 30))
+        src = _normalize_source(source, allow_all=True, default=SOURCE_ALL)
+        kw = (keyword or "").strip() or None
+        page_num = max(1, page)
+        lim = max(1, min(limit, 50))
+        per_limit = max(1, min(lim, 25)) if src == SOURCE_ALL else lim
 
         def fetch_maoyan():
             cid = _city(city)
-            if keyword and keyword.strip():
-                items = provider.search_performances(
-                    _client, keyword.strip(), cid,
-                    category=category, date=date or start_date, limit=lim,
+            if kw:
+                raw = provider.search_performances(
+                    _client, kw, cid,
+                    category=category, date=date or start_date,
+                    page=page_num, limit=per_limit,
                 )
-                return {"ok": True, "total": len(items), "items": items}
+                items = [_unify_maoyan_perf(x) for x in raw]
+                return {"ok": True, "total": len(items), "has_more": len(items) >= per_limit, "items": items}
             res = provider.list_performances(
                 _client, cid,
                 date=date, start_date=start_date, end_date=end_date,
                 time_filter=time_filter, category=category, sort=sort,
-                page=1, limit=lim,
+                page=page_num, limit=per_limit,
             )
-            return {
-                "ok": True,
-                "total": res["total"],
-                "has_more": res["has_more"],
-                "items": res["items"],
-            }
+            items = [_unify_maoyan_perf(x) for x in res["items"]]
+            return {"ok": True, "total": res["total"], "has_more": res["has_more"], "items": items}
 
         def fetch_damai():
-            if keyword and keyword.strip():
-                items = damai_provider.search_performances(
-                    _damai_client, keyword.strip(), city=city,
+            if kw:
+                raw = damai_provider.search_performances(
+                    _damai_client, kw, city=city,
                     category=category, date=date, start_date=start_date,
-                    end_date=end_date, limit=lim,
+                    end_date=end_date, limit=per_limit,
                 )
-                return {"ok": True, "total": len(items), "items": items}
+                items = [_unify_damai_perf(x) for x in raw]
+                return {"ok": True, "total": len(items), "has_more": False, "items": items}
             res = damai_provider.list_performances(
                 _damai_client, city=city,
                 date=date, start_date=start_date, end_date=end_date,
                 time_filter=time_filter, category=category, sort=sort,
-                page=1, limit=lim,
+                page=page_num, limit=per_limit,
             )
-            return {
-                "ok": True,
-                "total": res["total"],
-                "has_more": res["has_more"],
-                "items": res["items"],
-            }
+            items = [_unify_damai_perf(x) for x in res["items"]]
+            return {"ok": True, "total": res["total"], "has_more": res["has_more"], "items": items}
 
-        def safe_call(fn):
+        def safe(fn):
             try:
                 return fn()
             except MaoyanError as e:
@@ -132,340 +239,279 @@ def discover_performances(
             except Exception as e:
                 return {"ok": False, "error": "unexpected_error", "message": str(e)}
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_my = pool.submit(safe_call, fetch_maoyan)
-            f_dm = pool.submit(safe_call, fetch_damai)
-            maoyan_res = f_my.result()
-            damai_res = f_dm.result()
+        sources_summary: dict[str, dict] = {}
+        my_items: list[dict] = []
+        dm_items: list[dict] = []
+
+        if src == SOURCE_MAOYAN:
+            r = safe(fetch_maoyan)
+            my_items = r.pop("items", []) if r.get("ok") else []
+            sources_summary[SOURCE_MAOYAN] = {**r, "count": len(my_items)}
+            items = my_items
+        elif src == SOURCE_DAMAI:
+            r = safe(fetch_damai)
+            dm_items = r.pop("items", []) if r.get("ok") else []
+            sources_summary[SOURCE_DAMAI] = {**r, "count": len(dm_items)}
+            items = dm_items
+        else:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_my = pool.submit(safe, fetch_maoyan)
+                f_dm = pool.submit(safe, fetch_damai)
+                r_my = f_my.result()
+                r_dm = f_dm.result()
+            my_items = r_my.pop("items", []) if r_my.get("ok") else []
+            dm_items = r_dm.pop("items", []) if r_dm.get("ok") else []
+            sources_summary[SOURCE_MAOYAN] = {**r_my, "count": len(my_items)}
+            sources_summary[SOURCE_DAMAI] = {**r_dm, "count": len(dm_items)}
+            items = _interleave(my_items, dm_items)
 
         return {
-            "ok": bool(maoyan_res.get("ok") or damai_res.get("ok")),
+            "ok": any(v.get("ok") for v in sources_summary.values()),
             "query": {
                 "city": city,
+                "keyword": kw,
                 "date": date,
                 "start_date": start_date,
                 "end_date": end_date,
                 "time_filter": time_filter,
                 "category": category,
-                "keyword": keyword,
                 "sort": sort,
+                "source": src,
+                "page": page_num,
             },
-            "maoyan": maoyan_res,
-            "damai": damai_res,
+            "sources": sources_summary,
+            "items": items,
         }
 
     return _guard(run)
 
 
-@mcp.tool(description="列出猫眼演出分类、大麦演出细分分类，以及猫眼电影影厅类型（如 IMAX/杜比全景声/Dolby Cinema 等），便于精准筛选。")
-def list_categories() -> dict:
-    return _ok({
-        "maoyan_performance_categories": provider.available_categories(),
-        "damai_performance_categories": damai_provider.available_categories(),
-        "maoyan_movie_hall_types": provider.available_hall_types(),
-        "time_filters": ["全部", "今天", "明天", "本周末", "一周内(仅猫眼)", "一月内"],
-        "sort_options": {
-            "maoyan": ["recommend(推荐)", "hot(热门)", "latest(最新)", "price_asc(低价优先)", "time(最近开演)"],
-            "damai": ["recommend(推荐)", "latest(最新/热门)", "time(最近开演)", "default(综合)"],
-        },
-    })
+@mcp.tool(
+    description=(
+        "查看某场演出的详细信息（场馆、地址、时间范围、票价区间、开售时间、艺人、实名/限购、购票须知、巡演城市等），无需登录。"
+        "item_id 来自 find_performances；source 可传 \"猫眼\"、\"大麦\" 或默认 \"自动\"（自动按 ID 识别来源）。"
+    )
+)
+def get_performance_detail(
+    item_id: str,
+    source: str = "自动",
+    city: str = "北京",
+) -> dict:
+    def run():
+        src = _infer_performance_source(item_id, source)
+        if src == SOURCE_DAMAI:
+            detail = damai_provider.performance_detail(_damai_client, str(item_id))
+        else:
+            detail = provider.performance_detail(_client, str(item_id), _city(city))
+        detail = {"source": src, **detail}
+        return _ok(detail, source=src)
 
-
-# ---------------------------------------------------------------------------
-# Maoyan Movies (m.maoyan.com)
-# ---------------------------------------------------------------------------
-
-@mcp.tool(description="正在热映的电影列表（全国热映榜，不分城市）。")
-def get_hot_movies(limit: int = 10) -> dict:
-    return _guard(lambda: _ok(provider.hot_movies(_client, limit=max(1, min(limit, 30)))))
-
-
-@mcp.tool(description="即将上映的电影列表（按城市）。city 可传城市名如“北京”“深圳”或编号。")
-def get_coming_movies(city: str | int = "北京", limit: int = 10) -> dict:
-    return _guard(lambda: _ok(provider.coming_movies(_client, _city(city), max(1, min(limit, 30)))))
-
-
-@mcp.tool(description="按片名搜索电影。city 可传城市名如“北京”“深圳”或编号。")
-def search_movies(keyword: str, city: str | int = "北京") -> dict:
-    return _guard(lambda: _ok(provider.search_movies(_client, keyword, _city(city))))
-
-
-@mcp.tool(description="一部电影的详情：类型、导演、时长、评分、简介等。movie_id 来自搜索或热映列表。")
-def get_movie_detail(movie_id: int) -> dict:
-    return _guard(lambda: _ok(provider.movie_detail(_client, movie_id)))
-
-
-@mcp.tool(description="某城市的影院列表，可按影院名/地址关键词筛选。day 为 YYYY-MM-DD，默认今天。")
-def list_cinemas(city: str | int = "北京", keyword: str | None = None,
-                 limit: int = 20, day: str | None = None) -> dict:
-    day = day or _today()
-    return _guard(lambda: _ok(provider.list_cinemas(_client, _city(city), day, keyword, max(1, min(limit, 100)))))
+    return _guard(run)
 
 
 @mcp.tool(
     description=(
-        "【预售/开票监测 + 影厅筛选】按电影 + 城市 + 任意已开预售日期（不受 3 天限制！）查询全城有排片的影院及所有已开放预售的日期列表。"
-        "支持按影厅类型筛选 hall_type（如 IMAX、杜比全景声、Dolby Cinema、CGS中国巨幕、LUXE、4DX、4K 等）以及影院名/地址 keyword 筛选。"
-        "查到影院 ID 后可再调 get_cinema_showtimes(cinema_id, date=..., movie_id=...) 看具体场次时间与影厅。"
+        "查看某场演出的具体场次与票档余票。source 可传 \"猫眼\"、\"大麦\" 或默认 \"自动\"（按 ID 识别）。"
+        "猫眼支持免登录查看所有演出日期（all_show_dates）、每场时间及逐档价格说明与有票状态（强烈建议传 date: YYYY-MM-DD 只查目标日期；"
+        "仅预售专场或查精确数字余票时才需传 use_auth=true 并先导入猫眼 Cookie）。"
+        "大麦公开详情目前暂不返回分场次列表，会如实返回时间范围与票价区间。"
     )
 )
-def get_movie_showtimes_by_city(
-    movie_id: int,
+def get_performance_tickets(
+    item_id: str,
+    source: str = "自动",
+    city: str = "北京",
+    date: str | None = None,
+    max_shows: int = 8,
+    use_auth: bool = False,
+) -> dict:
+    def run():
+        src = _infer_performance_source(item_id, source)
+        if src == SOURCE_DAMAI:
+            res = damai_provider.performance_tickets(_damai_client, str(item_id))
+            return {**res, "source": src}
+        res = provider.performance_tickets(
+            _client, str(item_id), _city(city),
+            date=date, max_shows=max_shows, use_auth=use_auth,
+        )
+        return {**res, "source": src}
+
+    return _guard(run)
+
+
+# ---------------------------------------------------------------------------
+# 2. 电影（Movies — 来源：猫眼）
+# ---------------------------------------------------------------------------
+
+@mcp.tool(
+    description=(
+        "查找电影（正在热映 / 即将上映 / 按片名搜索），无需登录，数据来源：猫眼。"
+        "mode 可传 \"热映\"（默认）、\"待映\" 或 \"搜索\"；只要传入了 keyword 会自动按片名搜索。"
+    )
+)
+def find_movies(
+    mode: str = "热映",
+    keyword: str | None = None,
     city: str | int = "北京",
+    limit: int = 15,
+) -> dict:
+    def run():
+        kw = (keyword or "").strip()
+        lim = max(1, min(limit, 30))
+        m = (mode or "热映").strip().lower()
+        if kw or m in ("搜索", "search"):
+            if not kw:
+                raise MaoyanError("搜索电影时请传入 keyword（片名关键词）。")
+            items = provider.search_movies(_client, kw, _city(city))[:lim]
+            used_mode = "搜索"
+        elif m in ("待映", "即将上映", "coming"):
+            items = provider.coming_movies(_client, _city(city), lim)
+            used_mode = "待映"
+        else:
+            items = provider.hot_movies(_client, lim)
+            used_mode = "热映"
+        tagged = [{"source": SOURCE_MAOYAN, **x} for x in items]
+        return _ok(tagged, source=SOURCE_MAOYAN, mode=used_mode)
+
+    return _guard(run)
+
+
+@mcp.tool(description="查看一部电影的详细信息：类型、导演、演员、时长、评分、简介等（数据来源：猫眼）。")
+def get_movie_detail(movie_id: int) -> dict:
+    def run():
+        d = provider.movie_detail(_client, movie_id)
+        return _ok({"source": SOURCE_MAOYAN, **d}, source=SOURCE_MAOYAN)
+
+    return _guard(run)
+
+
+@mcp.tool(
+    description=(
+        "查找影院（数据来源：猫眼，无需登录）。支持两种用法："
+        "① 不传 movie_id：按城市和关键词查影院列表与起售价；"
+        "② 传 movie_id：查该电影在指定日期（支持任意远期预售日期，不受 3 天限制！）全城有排片的影院及全部已开放预售日期（available_dates），"
+        "并支持按影厅类型 hall_type（如 IMAX、杜比全景声、Dolby Cinema、CGS中国巨幕、LUXE、4DX、4K）和影院关键词筛选。"
+    )
+)
+def find_cinemas(
+    city: str | int = "北京",
+    movie_id: int | None = None,
     date: str | None = None,
     hall_type: str | int | None = None,
     keyword: str | None = None,
     limit: int = 20,
 ) -> dict:
-    day = date or _today()
-    return _guard(lambda: _ok(provider.movie_showtimes_by_city(
-        _client, movie_id, _city(city), day,
-        hall_type=hall_type, keyword=keyword, limit=max(1, min(limit, 50)),
-    )))
+    def run():
+        day = date or _today()
+        cid = _city(city)
+        lim = max(1, min(limit, 50))
+        if movie_id is not None:
+            res = provider.movie_showtimes_by_city(
+                _client, movie_id, cid, day,
+                hall_type=hall_type, keyword=keyword, limit=lim,
+            )
+            return _ok({"source": SOURCE_MAOYAN, **res}, source=SOURCE_MAOYAN)
+        cinemas = provider.list_cinemas(_client, cid, day, keyword, lim)
+        tagged = [{"source": SOURCE_MAOYAN, **c} for c in cinemas]
+        return _ok(tagged, source=SOURCE_MAOYAN, date=day)
+
+    return _guard(run)
 
 
 @mcp.tool(
     description=(
-        "某影院的排片：场次时间、影厅、版本、语言。传入 movie_id 时可查该片全部已开预售的远期日期（不再局限于 3 天！），"
-        "并在 available_dates 中返回所有有排片的日期；未传 movie_id 时默认覆盖近期 3 天。"
-        "售价为石墨字体加密，sell_price 为空，影城卡价（如有）在 vip_price。"
+        "查看某家影院的具体排片（场次时间、影厅、版本、语言、影城卡价 vip_price），数据来源：猫眼，无需登录。"
+        "传入 movie_id 时会拉取该片全部已开预售的远期日期（不再局限于 3 天），并在 available_dates 返回所有有排片的日期；"
+        "普通售价为猫眼石墨字体加密，sell_price 留空。"
     )
 )
-def get_cinema_showtimes(cinema_id: int, date: str | None = None,
-                         movie_id: int | None = None) -> dict:
-    return _guard(lambda: _ok(provider.cinema_showtimes(_client, cinema_id, date, movie_id),
-                              note="售价为猫眼石墨字体加密，接口未返回明文数字，故 sell_price 为空；vip_price 为影城卡价（如有）。"))
+def get_cinema_showtimes(
+    cinema_id: int,
+    movie_id: int | None = None,
+    date: str | None = None,
+) -> dict:
+    def run():
+        res = provider.cinema_showtimes(_client, cinema_id, date, movie_id)
+        return _ok(
+            {"source": SOURCE_MAOYAN, **res},
+            source=SOURCE_MAOYAN,
+            note="普通售价为猫眼石墨字体加密，sell_price 为空；vip_price 为影城卡价（如有）。",
+        )
+
+    return _guard(run)
 
 
 # ---------------------------------------------------------------------------
-# Maoyan Performances (show.maoyan.com + yanchu.maoyan.com)
+# 3. 辅助与登录凭证管理
 # ---------------------------------------------------------------------------
 
-@mcp.tool(
-    description=(
-        "猫眼全量演出列表（无需关键词、无需登录！）。按城市 + 精确日期/日期区间/快捷时间 + 分类 + 排序 + 分页浏览全城演出。"
-        "支持 date（单日 YYYY-MM-DD）、start_date/end_date（日期区间）、time_filter（今天/明天/本周末/一周内/一月内）、"
-        "category（全部/演唱会/话剧音乐剧/脱口秀/相声/音乐会/舞蹈芭蕾/戏曲艺术/休闲展览/亲子演出/Livehouse/音乐节/体育赛事/戏剧影像/电竞赛事）、"
-        "sort（recommend/hot/latest/price_asc/time）。返回 total、has_more 及每场演出的场馆、地址、时间范围、票价区间和购票链接。"
-    )
-)
-def list_performances(
-    city: str | int = "北京",
-    date: str | None = None,
-    start_date: str | None = None,
-    end_date: str | None = None,
-    time_filter: str | None = None,
-    category: str | int | None = None,
-    sort: str = "recommend",
-    page: int = 1,
-    limit: int = 20,
-) -> dict:
-    return _guard(lambda: _ok(provider.list_performances(
-        _client, _city(city),
-        date=date, start_date=start_date, end_date=end_date,
-        time_filter=time_filter, category=category, sort=sort,
-        page=page, limit=max(1, min(limit, 50)),
-    )))
+@mcp.tool(description="列出所有可用的筛选选项：演出分类、时间快捷筛选、排序方式、平台来源值（全部/猫眼/大麦）以及电影影厅类型。")
+def list_filters() -> dict:
+    return _ok({
+        "sources": [SOURCE_ALL, SOURCE_MAOYAN, SOURCE_DAMAI],
+        "performance_categories": {
+            SOURCE_MAOYAN: list(provider.available_categories().keys()),
+            SOURCE_DAMAI: damai_provider.available_categories(),
+        },
+        "time_filters": ["全部", "今天", "明天", "本周末", "一周内(仅猫眼)", "一月内"],
+        "sort_options": {
+            SOURCE_MAOYAN: ["推荐", "热门", "最新", "低价优先", "最近开演"],
+            SOURCE_DAMAI: ["推荐", "最新", "最近开演", "综合"],
+        },
+        "movie_hall_types": list(provider.available_hall_types().keys()),
+    })
 
 
 @mcp.tool(
     description=(
-        "猫眼演出全库关键词搜索（无需登录，不再局限于热门榜！如搜“茶馆”“开心麻花”“脱口秀”“前门”均可直接命中）。"
-        "支持按城市、分类、可选日期（date: YYYY-MM-DD）和分页筛选。"
+        "管理可选的平台登录凭证（绝大多数查询无需登录）。"
+        "action 可传 \"状态\"（默认，查看登录状态）、\"导入\"（导入浏览器 Cookie）或 \"退出\"（删除本地凭证）；"
+        "source 可传 \"全部\"（查看/退出两家）、\"猫眼\"（大众点评 dper=xxx，用于预售专场或精确数字余票）或 \"大麦\"（.damai.cn 的 cookie2=...; tb_token_=...，用于解锁大麦服务端搜索）。"
     )
 )
-def search_performances(
-    keyword: str,
-    city: str | int = "北京",
-    category: str | int | None = None,
-    date: str | None = None,
-    page: int = 1,
-    limit: int = 20,
+def manage_auth(
+    action: str = "状态",
+    source: str = "全部",
+    cookie: str | None = None,
 ) -> dict:
-    return _guard(lambda: _ok(provider.search_performances(
-        _client, keyword, _city(city), category=category, date=date,
-        page=page, limit=max(1, min(limit, 50)),
-    )))
+    def run():
+        act = (action or "状态").strip().lower()
+        if act in ("状态", "status"):
+            src = _normalize_source(source, allow_all=True, default=SOURCE_ALL)
+            if src == SOURCE_MAOYAN:
+                return _ok(_auth_status(_client), source=SOURCE_MAOYAN)
+            if src == SOURCE_DAMAI:
+                return _ok(_damai_auth_status(_damai_client), source=SOURCE_DAMAI)
+            return _ok({
+                SOURCE_MAOYAN: _auth_status(_client),
+                SOURCE_DAMAI: _damai_auth_status(_damai_client),
+            })
 
+        if act in ("导入", "import", "import_cookie"):
+            src = _normalize_source(source, allow_all=False, default=SOURCE_MAOYAN)
+            if not cookie or not cookie.strip():
+                raise MaoyanError("导入登录凭证时请传入 cookie。")
+            if src == SOURCE_DAMAI:
+                return {"source": SOURCE_DAMAI, **_damai_import_cookie(_damai_client, cookie)}
+            return {"source": SOURCE_MAOYAN, **_import_cookie(_client, cookie)}
 
-@mcp.tool(description="猫眼热门演出精选榜（按城市精选，可能含巡演推荐；若想按城市+日期查全量本地演出，请用 list_performances）。")
-def get_hot_performances(city: str | int = "北京", limit: int = 20) -> dict:
-    return _guard(lambda: _ok(provider.hot_performances(_client, _city(city), max(1, min(limit, 50)))))
+        if act in ("退出", "logout"):
+            src = _normalize_source(source, allow_all=True, default=SOURCE_ALL)
+            if src == SOURCE_MAOYAN:
+                return {"source": SOURCE_MAOYAN, **_logout()}
+            if src == SOURCE_DAMAI:
+                return {"source": SOURCE_DAMAI, **_damai_logout()}
+            return _ok({
+                SOURCE_MAOYAN: _logout(),
+                SOURCE_DAMAI: _damai_logout(),
+            })
 
+        raise MaoyanError(
+            f"不支持的 action：{action}",
+            hint="请传入：状态 / 导入 / 退出。",
+        )
 
-@mcp.tool(description="猫眼演出详情：演出时间范围、城市、场馆、地址、票价区间、开售时间、购票须知、实名/限购要求、艺人、简介等，无需登录。")
-def get_performance_detail(item_id: str, city: str | int = "北京") -> dict:
-    return _guard(lambda: _ok(provider.performance_detail(_client, item_id, _city(city))))
-
-
-@mcp.tool(
-    description=(
-        "猫眼演出逐场次与票档余票（现已支持免登录查询！）：返回所有演出日期（all_show_dates）、"
-        "每场日期/星期/时间/是否有票（has_inventory），以及逐档票名/说明、票面价/实售价、是否有票（stockable/sold_out）。"
-        "建议对多场演出传 date (YYYY-MM-DD) 精准查当天票档；如为未公开场次的预售专场，传 use_auth=true 并导入 dper Cookie 可查预选及精确余票数。"
-    )
-)
-def get_performance_tickets(
-    item_id: str,
-    city: str | int = "北京",
-    date: str | None = None,
-    max_shows: int = 8,
-    use_auth: bool = False,
-) -> dict:
-    return _guard(lambda: provider.performance_tickets(
-        _client, item_id, _city(city), date=date, max_shows=max_shows, use_auth=use_auth
-    ))
-
-
-@mcp.tool(description="查看猫眼当前登录状态。")
-def auth_status() -> dict:
-    return _guard(lambda: _auth_status(_client))
-
-
-@mcp.tool(description="导入猫眼登录 Cookie（仅查预售专场或精确数字余票时需要）：先在浏览器登录大众点评（www.dianping.com）取 .dianping.com 的 dper 值，传入 dper=xxx。")
-def import_cookie(cookie: str) -> dict:
-    return _guard(lambda: _import_cookie(_client, cookie))
-
-
-@mcp.tool(description="退出猫眼登录：删除本机保存的登录凭证。")
-def logout() -> dict:
-    return _guard(lambda: _logout())
-
-
-@mcp.tool(description="【暂未实现】发送猫眼短信验证码（美团/点评登录需过滑块验证）。")
-def send_sms_code(phone: str) -> dict:
-    if not re.fullmatch(r"1\d{10}", phone or ""):
-        return {"ok": False, "error": "bad_phone", "message": "手机号格式不正确，应为 11 位、1 开头。"}
-    return LoginUnavailableError().as_dict()
-
-
-@mcp.tool(description="【暂未实现】用猫眼短信验证码登录。")
-def login_with_sms(phone: str, code: str) -> dict:
-    if not re.fullmatch(r"1\d{10}", phone or ""):
-        return {"ok": False, "error": "bad_phone", "message": "手机号格式不正确，应为 11 位、1 开头。"}
-    if not re.fullmatch(r"\d{4,8}", code or ""):
-        return {"ok": False, "error": "bad_code", "message": "验证码格式不正确。"}
-    return LoginUnavailableError().as_dict()
-
-
-# ---------------------------------------------------------------------------
-# Damai (大麦) — read-only performance queries. Damai has no movies.
-# ---------------------------------------------------------------------------
-
-@mcp.tool(
-    description=(
-        "大麦全量演出列表（无需关键词、无需登录！服务端按城市与日期精准筛选）。"
-        "支持任意中国城市（如 北京/上海/深圳/杭州/成都 或“全国”）、精确日期（date: YYYY-MM-DD）或日期区间（start_date/end_date）、"
-        "快捷时间（time_filter: 全部/今天/明天/本周末/一月内）、14 个细分分类（category: 全部/演唱会/音乐节/Livehouse/话剧音乐剧/脱口秀/"
-        "展览/相声/戏曲/音乐会/舞蹈舞剧/沉浸式演出/儿童亲子/体育/演艺旅游/曲苑杂坛）、"
-        "排序（sort: recommend/latest/time/default）与分页（page/limit）。返回 total、has_more 及详细演出列表。"
-    )
-)
-def damai_list_performances(
-    city: str | None = "北京",
-    date: str | None = None,
-    start_date: str | None = None,
-    end_date: str | None = None,
-    time_filter: str | None = None,
-    category: str | int | None = None,
-    sort: str = "recommend",
-    page: int = 1,
-    limit: int = 20,
-) -> dict:
-    return _guard(lambda: _ok(damai_provider.list_performances(
-        _damai_client,
-        city=city, date=date, start_date=start_date, end_date=end_date,
-        time_filter=time_filter, category=category, sort=sort,
-        page=page, limit=max(1, min(limit, 50)),
-    )))
-
-
-@mcp.tool(
-    description=(
-        "大麦某城市热门演出列表（现已修复为服务端本城精准查询，不再受全国榜限制），支持按城市、分类和可选日期筛选。"
-        "需要分页或排序时推荐用 damai_list_performances。"
-    )
-)
-def damai_get_hot_performances(
-    city: str | None = "北京",
-    category: str | int | None = None,
-    date: str | None = None,
-    start_date: str | None = None,
-    end_date: str | None = None,
-    limit: int = 20,
-) -> dict:
-    return _guard(lambda: _ok(damai_provider.hot_performances(
-        _damai_client, city=city, category=category,
-        date=date, start_date=start_date, end_date=end_date,
-        limit=max(1, min(limit, 50)),
-    )))
-
-
-@mcp.tool(
-    description=(
-        "大麦按关键词搜演出（片名/艺人/场馆名/分类），支持同时限定城市、分类与日期/日期区间。"
-        "未登录时会在该城市（及所选日期/分类）的本地列表前 300 条内筛选；导入大麦登录 Cookie 后自动使用大麦服务端搜索。"
-    )
-)
-def damai_search_performances(
-    keyword: str,
-    city: str | None = "北京",
-    category: str | int | None = None,
-    date: str | None = None,
-    start_date: str | None = None,
-    end_date: str | None = None,
-    limit: int = 20,
-) -> dict:
-    return _guard(lambda: _ok(damai_provider.search_performances(
-        _damai_client, keyword, city=city, category=category,
-        date=date, start_date=start_date, end_date=end_date,
-        limit=max(1, min(limit, 50)),
-    )))
-
-
-@mcp.tool(description="大麦演出详情：时间、城市、场馆、地址、票价区间、开售时间、艺人、巡演城市列表等，无需登录。item_id 来自大麦演出列表。")
-def damai_get_performance_detail(item_id: str) -> dict:
-    return _guard(lambda: _ok(damai_provider.performance_detail(_damai_client, item_id)))
-
-
-@mcp.tool(description="大麦演出场次与票档。大麦公开 H5 详情接口目前不返回场次列表，本工具返回时间范围与票价区间并如实说明；如需逐场票档余票可同时查猫眼侧 get_performance_tickets（免登录）。")
-def damai_get_performance_tickets(item_id: str) -> dict:
-    return _guard(lambda: damai_provider.performance_tickets(_damai_client, item_id))
-
-
-@mcp.tool(description="查看大麦当前登录状态。")
-def damai_auth_status() -> dict:
-    return _guard(lambda: _damai_auth_status(_damai_client))
-
-
-@mcp.tool(description="导入大麦登录 Cookie（.damai.cn 的 cookie2=...; tb_token_=... 等，用于解锁大麦服务端全库关键词搜索）。")
-def damai_import_cookie(cookie: str) -> dict:
-    return _guard(lambda: _damai_import_cookie(_damai_client, cookie))
-
-
-@mcp.tool(description="退出大麦登录：删除本机保存的大麦登录凭证。")
-def damai_logout() -> dict:
-    return _guard(lambda: _damai_logout())
-
-
-@mcp.tool(description="【暂未实现】大麦发送短信验证码（淘宝/支付宝账号体系需滑块/扫码）。")
-def damai_send_sms_code(phone: str) -> dict:
-    if not re.fullmatch(r"1\d{10}", phone or ""):
-        return {"ok": False, "error": "bad_phone", "message": "手机号格式不正确，应为 11 位、1 开头。"}
-    return {"ok": False, "error": "sms_login_unavailable",
-            "message": "短信验证码登录暂未实现：大麦登录是淘宝/支付宝账号体系，需要先通过滑块验证或 App 扫码，无法用纯接口完成。",
-            "hint": "可用替代方案：damai_import_cookie，从浏览器导入登录后的 Cookie（cookie2、tb_token_ 等）。"}
-
-
-@mcp.tool(description="【暂未实现】大麦用短信验证码登录。")
-def damai_login_with_sms(phone: str, code: str) -> dict:
-    if not re.fullmatch(r"1\d{10}", phone or ""):
-        return {"ok": False, "error": "bad_phone", "message": "手机号格式不正确，应为 11 位、1 开头。"}
-    if not re.fullmatch(r"\d{4,8}", code or ""):
-        return {"ok": False, "error": "bad_code", "message": "验证码格式不正确。"}
-    return {"ok": False, "error": "sms_login_unavailable",
-            "message": "短信验证码登录暂未实现：大麦登录是淘宝/支付宝账号体系，需要先通过滑块验证或 App 扫码，无法用纯接口完成。",
-            "hint": "可用替代方案：damai_import_cookie，从浏览器导入登录后的 Cookie（cookie2、tb_token_ 等）。"}
+    return _guard(run)
 
 
 def main() -> None:
