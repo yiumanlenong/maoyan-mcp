@@ -1,20 +1,22 @@
 """HTTP client for Maoyan's public web endpoints.
 
-Two hosts are used, both verified 2026-12-03 (see NOTES.md):
+Three hosts are used:
 
 * ``m.maoyan.com`` — movie APIs (``/ajax/*``), no login, mobile User-Agent.
-* ``yanchu.maoyan.com`` — performance (演出) APIs, no login for the hot
-  list and project detail, desktop User-Agent. The ticket/show endpoints
-  on this host require a logged-in ``dper`` token.
+* ``show.maoyan.com`` — public performance (演出) catalog, search, detail,
+  shows and ticket tiers (``/maoyansh/myshow/ajax/*``), no login, mobile UA.
+* ``yanchu.maoyan.com`` — hot-list & authenticated performance ticket APIs
+  (``/my/odea/*``), desktop/Chrome UA.
 
 Requests are kept at an ordinary-use rate (minimum ~0.4 s between calls)
-and the client never sends credentials unless a tool explicitly needs them.
+and guarded by a lock so concurrent HTTP MCP tool calls stay thread-safe.
 """
 
 from __future__ import annotations
 
 import os
 import ssl
+import threading
 import time
 
 import httpx
@@ -22,6 +24,7 @@ import httpx
 from .errors import AuthRequiredError, UpstreamError
 
 MOVIE_BASE = "https://m.maoyan.com"
+SHOW_BASE = "https://show.maoyan.com"
 YANHU_BASE = "https://yanchu.maoyan.com"
 USERCENTER_BASE = "https://usercenter-inf.maoyan.com"
 
@@ -30,8 +33,6 @@ MOBILE_UA = (
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
 )
 DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
-# Full desktop Chrome UA, used for the H5 (dianping) endpoints: the
-# ticket/show APIs reject the bare DESKTOP_UA above.
 CHROME_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
@@ -45,10 +46,6 @@ MIN_INTERVAL = 0.4
 
 class MaoyanClient:
     def __init__(self) -> None:
-        # Do NOT let httpx parse the environment's NO_PROXY list: bracketed
-        # IPv6 entries (e.g. "[::1]") make it raise InvalidURL. Pass the
-        # egress proxy explicitly instead (value taken from the environment,
-        # never logged or stored).
         proxy = (
             os.environ.get("https_proxy")
             or os.environ.get("HTTPS_PROXY")
@@ -60,18 +57,30 @@ class MaoyanClient:
             follow_redirects=True,
             trust_env=False,
             proxy=proxy,
-            # Use the OS default TLS context (which honours SSL_CERT_FILE /
-            # the egress CA bundle) instead of httpx's bundled certifi store.
             verify=ssl.create_default_context(),
         )
+        self._lock = threading.Lock()
         self._last_at = 0.0
 
     def _throttle(self) -> None:
-        now = time.monotonic()
-        wait = MIN_INTERVAL - (now - self._last_at)
-        if wait > 0:
-            time.sleep(wait)
-        self._last_at = time.monotonic()
+        with self._lock:
+            now = time.monotonic()
+            wait = MIN_INTERVAL - (now - self._last_at)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_at = time.monotonic()
+
+    @staticmethod
+    def _headers_for_base(base: str) -> dict[str, str]:
+        if base == "yanchu":
+            return {"User-Agent": DESKTOP_UA, "Accept-Encoding": "gzip"}
+        if base == "show":
+            return {
+                "User-Agent": MOBILE_UA,
+                "Referer": "https://show.maoyan.com/",
+                "Accept": "application/json, text/plain, */*",
+            }
+        return {"User-Agent": MOBILE_UA, "Referer": "https://m.maoyan.com/"}
 
     def get_json(
         self,
@@ -81,19 +90,27 @@ class MaoyanClient:
         params: dict | None = None,
         token: str | None = None,
     ) -> dict:
-        """GET ``url`` (absolute) and return the parsed JSON body.
-
-        ``base`` selects the User-Agent / Referer pair: ``"movie"`` for
-        m.maoyan.com, ``"yanchu"`` for yanchu.maoyan.com.
-        """
+        """GET ``url`` (absolute) and return the parsed JSON body."""
         self._throttle()
-        if base == "yanchu":
-            headers = {"User-Agent": DESKTOP_UA, "Accept-Encoding": "gzip"}
-        else:
-            headers = {"User-Agent": MOBILE_UA, "Referer": "https://m.maoyan.com/"}
+        headers = self._headers_for_base(base)
         if token:
             params = {**(params or {}), "token": token}
         resp = self._http.get(url, params=params, headers=headers)
+        return self._parse(resp, url)
+
+    def post_form_json(
+        self,
+        url: str,
+        *,
+        data: dict | None = None,
+        params: dict | None = None,
+        base: str = "movie",
+    ) -> dict:
+        """POST form-encoded ``data`` to ``url`` and return parsed JSON."""
+        self._throttle()
+        headers = self._headers_for_base(base)
+        headers["Accept"] = "application/json, text/plain, */*"
+        resp = self._http.post(url, params=params, data=data, headers=headers)
         return self._parse(resp, url)
 
     def request_json(
@@ -105,17 +122,7 @@ class MaoyanClient:
         json_body: dict | None = None,
         cookie: str | None = None,
     ) -> dict:
-        """A request to the H5 ticket/show endpoints.
-
-        Verified 2026-12-03: the on-sale show/ticket APIs accept requests
-        that (a) carry the logged-in ``dper`` as a ``Cookie`` header (NOT
-        as a ``token`` query param), (b) use the full Chrome UA with the
-        h5.dianping.com Referer/Origin, and (c) do NOT carry
-        ``sellChannel`` / ``optimus_*`` query params — those trigger the
-        H5guard signature check and the server answers 403. No mtgsig is
-        needed for this path. ``cookie`` is the raw ``dper`` value; it is
-        never logged.
-        """
+        """A request to the H5 ticket/show endpoints (authenticated)."""
         self._throttle()
         headers = {
             "User-Agent": CHROME_UA,
@@ -152,7 +159,7 @@ class MaoyanClient:
             code = err.get("code")
             if code == 403:
                 raise AuthRequiredError(err.get("message") or "请先登录")
-            raise UpstreamError(err.get("message") or "猫眼返回业务错误")
+            raise UpstreamError(err.get("message") or data.get("msg") or "猫眼返回业务错误")
         if not isinstance(data, dict):
             raise UpstreamError("猫眼返回了意外的结构")
         return data
